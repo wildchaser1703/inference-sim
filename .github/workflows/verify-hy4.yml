@@ -51,8 +51,9 @@ jobs:
                 block_size: 64
                 max_model_len: 32768
           YAML
+          "$RUNNER_TEMP/blis" run --check --scenarios "$RUNNER_TEMP/scenarios" --scenario hy4.yaml --rate 1 --num-requests 2
           "$RUNNER_TEMP/blis" run --scenarios "$RUNNER_TEMP/scenarios" --scenario hy4.yaml --rate 1 --num-requests 2 > "$RUNNER_TEMP/result.json"
-          python3 -c 'import json,sys; result=json.load(open(sys.argv[1])); print("Result keys",list(result)); print("Request rows",len(result.get("request_rows",[])))' "$RUNNER_TEMP/result.json"
+          python3 -c 'import json,sys; result=json.load(open(sys.argv[1])); print("Result keys",list(result)); assert len(result["request_rows"]) == 2; print("Two request rows")' "$RUNNER_TEMP/result.json"
       - name: vLLM memory and grouping
         if: matrix.task == 'vllm'
         run: |
