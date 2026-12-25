@@ -1,0 +1,80 @@
+name: Verify Hy4-flash KV
+on:
+  push:
+    branches: [verify/hy4-flash-indexpool]
+permissions:
+  contents: read
+env:
+  GOTOOLCHAIN: local
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [build, vllm, substrate, lint, bytegate]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 9d204cc827ba12e08fbc56aa6f2d4908afa52c2b
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/go-toolchain
+      - name: Check the candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "9d204cc827ba12e08fbc56aa6f2d4908afa52c2b"
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          test -z "$(gofmt -l $(git diff --name-only HEAD^ HEAD -- '*.go'))"
+      - name: Build and simulate Hy4-flash
+        if: matrix.task == 'build'
+        run: |
+          go build ./...
+          go build -o "$RUNNER_TEMP/blis" .
+          mkdir "$RUNNER_TEMP/scenarios"
+          cat > "$RUNNER_TEMP/scenarios/hy4.yaml" <<'YAML'
+          kind: Scenario
+          name: hy4
+          engine: {kind: vllm}
+          model: hy4-flash
+          coefficients: [cost-model-primitives, cost-model-collectives, cost-model-host-overheads, cost-model-attention, cost-model-recurrent, cost-model-memory]
+          cluster: {hardware: h200, nodes: 1, gpus_per_node: 8}
+          ---
+          kind: Deployment
+          name: hy4
+          pools:
+            - role: colocated
+              nodes: 1
+              parallel: {tp: 4, pp: 1, dp: 1, enable_expert_parallel: false}
+              engine:
+                block_size: 64
+                max_model_len: 32768
+          YAML
+          "$RUNNER_TEMP/blis" run --scenarios "$RUNNER_TEMP/scenarios" --scenario hy4.yaml --rate 1 --num-requests 2 > "$RUNNER_TEMP/result.json"
+          python3 -c 'import json,sys; result=json.load(open(sys.argv[1])); print("Result keys",list(result)); print("Request rows",len(result.get("request_rows",[])))' "$RUNNER_TEMP/result.json"
+      - name: vLLM memory and grouping
+        if: matrix.task == 'vllm'
+        run: |
+          go test -v -count=1 ./engines/vllm/core/kernelmodel -run Hy4Flash
+          go vet ./engines/vllm/core/kernelmodel ./engines/vllm/core/kv
+          go test -count=1 -timeout 30m ./engines/vllm/core/kernelmodel ./engines/vllm/core/kv ./engines/vllm/core/vllm
+      - name: Embedded catalog and kernel
+        if: matrix.task == 'substrate'
+        run: |
+          go run ./substrate/validate/cmd/validate-catalog substrate/catalog
+          go run ./substrate/validate/cmd/validate-registry substrate/registry
+          go run ./substrate/tools/prcheck commits -base HEAD^ -head HEAD
+          go run ./substrate/tools/prcheck workflows
+          go run ./substrate/tools/prcheck versions
+          go run ./substrate/tools/prcheck docrefs
+          go test -count=1 -timeout 30m ./substrate/load ./substrate/kernel/...
+      - name: Lint
+        if: matrix.task == 'lint'
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
+          "$(go env GOPATH)/bin/golangci-lint" run --timeout=20m $(go list ./... | grep -v '/substrate/\|/substrate$' | sed 's#^github.com/inference-sim/inference-sim#.#')
+          "$(go env GOPATH)/bin/golangci-lint" run --timeout=10m --new-from-rev=HEAD^ ./substrate/...
+      - name: Byte gate
+        if: matrix.task == 'bytegate'
+        run: go test -timeout 20m ./internal/bytegate
